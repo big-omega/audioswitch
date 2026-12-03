@@ -24,8 +24,8 @@ struct DevicePanel: View {
     /// inside a `ScrollView`, so the snapshot mode lays the cards out directly.
     var scrollable: Bool = true
 
-    @State private var isLaunchAtLoginEnabled = LaunchAtLogin.isEnabled
-    @State private var isShowingAbout = false
+    @ViewState private var isLaunchAtLoginEnabled = LaunchAtLogin.isEnabled
+    @ViewState private var isShowingAbout = false
 
     var body: some View {
         Group {
@@ -446,7 +446,7 @@ private struct HoverRow<Content: View>: View {
     let action: () -> Void
     @ViewBuilder let content: Content
 
-    @State private var isHovered = false
+    @ViewState private var isHovered = false
 
     var body: some View {
         Button(action: action) {
@@ -611,7 +611,7 @@ private struct FooterButton: View {
     let symbol: String
     let action: () -> Void
 
-    @State private var isHovered = false
+    @ViewState private var isHovered = false
 
     var body: some View {
         Button(action: action) {

@@ -15,11 +15,20 @@ INSTALL_DIR="/Applications"
 
 cd "${PROJECT_DIR}"
 
-echo "==> Running tests"
-swift test
+# XCTest ships only with Xcode; SKIP_TESTS=1 lets a Command Line Tools-only
+# machine still build the app.
+if [[ "${SKIP_TESTS:-}" == "1" ]]; then
+    echo "==> Skipping tests (SKIP_TESTS=1)"
+else
+    echo "==> Running tests"
+    swift test
+fi
 
 echo "==> Building release binary (arm64)"
 swift build -c release --arch arm64
+# The products directory differs between SwiftPM build systems (the classic
+# .build/arm64-apple-macosx/release vs .build/out/Products/Release), so ask.
+BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
 
 echo "==> Rendering app icon"
 # The icon is drawn from code (packaging/make_icon.swift) so it always matches
@@ -32,7 +41,7 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" \
          "${APP_BUNDLE}/Contents/Frameworks"
 
-cp ".build/arm64-apple-macosx/release/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+cp "${BIN_DIR}/${APP_NAME}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp "packaging/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "packaging/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
@@ -41,7 +50,7 @@ cp "packaging/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 # where Localization.resourceBundle looks first. (Not where SwiftPM's own
 # `Bundle.module` accessor looks, which is why the app resolves it by hand; see
 # the comment on Localization.resourceBundle.)
-RESOURCE_BUNDLE=".build/arm64-apple-macosx/release/AudioSwitch_AudioSwitch.bundle"
+RESOURCE_BUNDLE="${BIN_DIR}/AudioSwitch_AudioSwitch.bundle"
 if [[ -d "${RESOURCE_BUNDLE}" ]]; then
     cp -R "${RESOURCE_BUNDLE}" "${APP_BUNDLE}/Contents/Resources/"
 else

@@ -47,7 +47,7 @@
 	<key>NSSupportsSuddenTermination</key>
 	<false/>
 	<key>SUEnableAutomaticChecks</key>
-	<true/>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/iamzifei/audioswitch/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>

@@ -115,7 +115,7 @@ private struct LinkButton: View {
     let symbol: String
     let action: () -> Void
 
-    @State private var isHovered = false
+    @ViewState private var isHovered = false
 
     var body: some View {
         Button(action: action) {
