@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import os
 
 /// Live input level meter for the current default input device.
 ///
@@ -47,6 +48,9 @@ public final class InputLevelMeter: ObservableObject {
     /// change notifications into a single restart.
     nonisolated static let restartDelay: TimeInterval = 0.3
 
+    /// How often the main thread picks up the latest peak while metering.
+    nonisolated static let pollInterval: TimeInterval = 1.0 / 30
+
     /// Serial queue that owns every HAL start / stop call.
     private let audioQueue = DispatchQueue(label: "AudioSwitch.InputLevelMeter", qos: .userInitiated)
 
@@ -54,10 +58,20 @@ public final class InputLevelMeter: ObservableObject {
     private nonisolated(unsafe) var tap: DeviceTap?
 
     /// Bumped on every start / stop so readings and results from a superseded
-    /// session are ignored.
+    /// session are ignored. `latestSession` mirrors it for `audioQueue`, so a
+    /// start that was queued behind a slow HAL call and has since been
+    /// superseded does not open the device at all.
     private var session = 0
+    private nonisolated let latestSession = OSAllocatedUnfairLock(initialState: 0)
+
+    /// Whether the caller wants metering (between `start()` and `stop()`).
+    /// Separate from `isRunning`, which is whether a tap actually opened: a
+    /// device that failed to open must not stop the next device change from
+    /// retrying.
+    private var isObserving = false
 
     private var pendingRestart: DispatchWorkItem?
+    private var pollTimer: Timer?
 
     public init() {
         isAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
@@ -71,28 +85,34 @@ public final class InputLevelMeter: ObservableObject {
     }
 
     deinit {
-        let queue = audioQueue
         // `tap` is only ever touched on `audioQueue`; hand it over there.
         if let tap {
-            queue.async { tap.stop() }
+            audioQueue.async { tap.stop() }
         }
+        pollTimer?.invalidate()
     }
 
     // MARK: - Lifecycle
 
     /// Starts metering, requesting microphone access the first time.
     public func start() {
-        guard !isRunning else { return }
+        guard !isObserving else { return }
+        isObserving = true
 
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             isAuthorized = true
             startTap()
         case .notDetermined:
+            // The permission prompt can close the popover (and so call
+            // `stop()`) before the answer arrives; only start if this request
+            // is still the current one.
+            let requested = session
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 Task { @MainActor in
                     guard let self else { return }
                     self.isAuthorized = granted
+                    guard self.isObserving, self.session == requested else { return }
                     if granted {
                         self.startTap()
                     } else {
@@ -111,13 +131,16 @@ public final class InputLevelMeter: ObservableObject {
     public func stop() {
         pendingRestart?.cancel()
         pendingRestart = nil
-        session += 1
-        if isRunning {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        bumpSession()
+        if isObserving {
             audioQueue.async { [self] in
                 tap?.stop()
                 tap = nil
             }
         }
+        isObserving = false
         isRunning = false
         level = 0
         decibels = nil
@@ -129,11 +152,11 @@ public final class InputLevelMeter: ObservableObject {
     /// device-change publisher, which fires synchronously inside the click that
     /// switched devices. Touching the HAL there is what used to hang the app.
     public func restartIfRunning() {
-        guard isRunning else { return }
+        guard isObserving else { return }
         pendingRestart?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.isRunning else { return }
+                guard let self, self.isObserving else { return }
                 self.pendingRestart = nil
                 self.stop()
                 self.start()
@@ -145,46 +168,62 @@ public final class InputLevelMeter: ObservableObject {
 
     // MARK: - Device tap
 
-    private func startTap() {
+    private func bumpSession() {
         session += 1
-        let current = session
-        isRunning = true
+        let value = session
+        latestSession.withLock { $0 = value }
+    }
 
-        let report: @Sendable (Float) -> Void = { [weak self] measured in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self, self.session == current else { return }
-                    self.apply(measured)
-                }
-            }
-        }
+    private func startTap() {
+        bumpSession()
+        let current = session
+        let latestSession = latestSession
 
         audioQueue.async { [self] in
             tap?.stop()
             tap = nil
+            // Superseded while waiting in the queue: do not open the device
+            // only for the stop queued behind us to close it again.
+            guard latestSession.withLock({ $0 }) == current else { return }
 
-            let result = DeviceTap.start(onReading: report)
-            let failure: String?
-            switch result {
-            case .success(let started):
+            let result = DeviceTap.start()
+            if case .success(let started) = result {
                 tap = started
-                failure = nil
-            case .failure(let reason):
-                failure = reason.message
             }
 
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard self.session == current else { return }
-                    if let failure {
-                        self.isRunning = false
-                        self.unavailableReason = failure
-                    } else {
+                    switch result {
+                    case .success(let started):
+                        self.isRunning = true
                         self.unavailableReason = nil
+                        self.startPolling(started)
+                    case .failure(let failure):
+                        self.isRunning = false
+                        self.unavailableReason = failure.message
                     }
                 }
             }
         }
+    }
+
+    /// Reads the tap's peak on the main thread. The IO thread only records the
+    /// peak; it never dispatches, allocates or blocks.
+    private func startPolling(_ tap: DeviceTap) {
+        pollTimer?.invalidate()
+        let current = session
+        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.session == current else { return }
+                if let peak = tap.takePeak() {
+                    self.apply(Self.decibels(fromPeak: peak))
+                }
+            }
+        }
+        // `.common` so the meter keeps moving while the popover tracks events.
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     /// Smooths the published level so the bar does not flicker.
@@ -239,30 +278,30 @@ public final class InputLevelMeter: ObservableObject {
 // MARK: - DeviceTap
 
 /// An input-only IOProc on one explicit device. Created, started and stopped
-/// on the meter's private queue; the IO block itself runs on the HAL's IO
-/// thread and only does a peak scan.
+/// on the meter's private queue. The IO block runs on the HAL's real-time IO
+/// thread, so it only scans samples and records the peak without blocking.
 final class DeviceTap: @unchecked Sendable {
 
     struct Failure: Error {
         let message: String
     }
 
-    /// About one reading per 1024 frames, matching the previous tap size, so
-    /// the main thread is not woken for every HAL buffer.
-    private static let framesPerReading: UInt32 = 1024
-
     let deviceID: AudioObjectID
     private var procID: AudioDeviceIOProcID?
 
-    // Only touched on the IO thread.
-    private var accumulatedPeak: Float = 0
-    private var accumulatedFrames: UInt32 = 0
+    /// Which input buffers (one per input stream) hold 32-bit native float.
+    private let readableStreams: [Bool]
 
-    private init(deviceID: AudioObjectID) {
+    /// Highest peak since the main thread last took it; `nil` when no audio
+    /// arrived in between.
+    private let peak = OSAllocatedUnfairLock<Float?>(initialState: nil)
+
+    private init(deviceID: AudioObjectID, readableStreams: [Bool]) {
         self.deviceID = deviceID
+        self.readableStreams = readableStreams
     }
 
-    static func start(onReading: @escaping @Sendable (Float) -> Void) -> Result<DeviceTap, Failure> {
+    static func start() -> Result<DeviceTap, Failure> {
         guard let deviceID = CoreAudioProperty.value(
             CoreAudioProperty.systemObject,
             CoreAudioProperty.address(kAudioHardwarePropertyDefaultInputDevice),
@@ -271,33 +310,44 @@ final class DeviceTap: @unchecked Sendable {
             return .failure(Failure(message: "No input device"))
         }
 
-        // The IOProc delivers buffers in the device's virtual format; the HAL
-        // uses 32-bit float for that on every device we have seen, but check
-        // rather than misreading integer samples.
-        guard let format = CoreAudioProperty.value(
+        // The IOProc hands over one buffer per input stream, each in that
+        // stream's virtual format. Only 32-bit native-endian float is read;
+        // other streams are skipped rather than misread.
+        let streams = CoreAudioProperty.array(
             deviceID,
-            CoreAudioProperty.address(kAudioDevicePropertyStreamFormat, scope: kAudioObjectPropertyScopeInput),
-            as: AudioStreamBasicDescription.self
-        ), format.mChannelsPerFrame > 0, format.mSampleRate > 0 else {
+            CoreAudioProperty.address(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput),
+            of: AudioStreamID.self
+        )
+        guard !streams.isEmpty else {
             return .failure(Failure(message: "This input device provides no signal"))
         }
-        guard format.mFormatID == kAudioFormatLinearPCM,
-              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              format.mBitsPerChannel == 32
-        else {
+        let readable = streams.map { stream -> Bool in
+            guard let format = CoreAudioProperty.value(
+                stream,
+                CoreAudioProperty.address(kAudioStreamPropertyVirtualFormat),
+                as: AudioStreamBasicDescription.self
+            ) else { return false }
+            return format.mFormatID == kAudioFormatLinearPCM
+                && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+                && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
+                && format.mBitsPerChannel == 32
+                && format.mChannelsPerFrame > 0
+        }
+        guard readable.contains(true) else {
             return .failure(Failure(message: "Unsupported input format"))
         }
 
-        let tap = DeviceTap(deviceID: deviceID)
+        let tap = DeviceTap(deviceID: deviceID, readableStreams: readable)
         var procID: AudioDeviceIOProcID?
         let created = AudioDeviceCreateIOProcIDWithBlock(&procID, deviceID, nil) {
             [tap] _, inputData, _, _, _ in
-            tap.consume(inputData, onReading: onReading)
+            tap.consume(inputData)
         }
         guard created == noErr, let procID else {
             return .failure(Failure(message: "Could not start metering"))
         }
         tap.procID = procID
+        tap.disableOutputStreams()
 
         guard AudioDeviceStart(deviceID, procID) == noErr else {
             AudioDeviceDestroyIOProcID(deviceID, procID)
@@ -314,26 +364,61 @@ final class DeviceTap: @unchecked Sendable {
         self.procID = nil
     }
 
-    private func consume(
-        _ inputData: UnsafePointer<AudioBufferList>,
-        onReading: @Sendable (Float) -> Void
-    ) {
+    /// Takes the peak recorded since the last call. Main thread.
+    func takePeak() -> Float? {
+        peak.withLock { value in
+            defer { value = nil }
+            return value
+        }
+    }
+
+    /// A new IOProc runs every stream of the device, outputs included. Turn
+    /// the output streams off so a duplex device (USB headset, aggregate) is
+    /// not driven for output just to read its microphone. Best effort.
+    private func disableOutputStreams() {
+        guard let procID else { return }
+        var address = CoreAudioProperty.address(
+            kAudioDevicePropertyIOProcStreamUsage, scope: kAudioObjectPropertyScopeOutput
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioHardwareIOProcStreamUsage>.size)
+        else { return }
+
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size), alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment
+        )
+        defer { raw.deallocate() }
+        let usage = raw.bindMemory(to: AudioHardwareIOProcStreamUsage.self, capacity: 1)
+        usage.pointee.mIOProc = unsafeBitCast(procID, to: UnsafeMutableRawPointer.self)
+
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, raw) == noErr else { return }
+        let count = Int(usage.pointee.mNumberStreams)
+        guard count > 0 else { return }
+        let flags = raw.advanced(by: MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn)!)
+            .bindMemory(to: UInt32.self, capacity: count)
+        for index in 0..<count {
+            flags[index] = 0
+        }
+        AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, raw)
+    }
+
+    /// IO thread: scan for the peak and record it if the lock is free. Never
+    /// waits, allocates or dispatches.
+    private func consume(_ inputData: UnsafePointer<AudioBufferList>) {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
-        var frames: UInt32 = 0
-        for buffer in buffers {
-            guard let data = buffer.mData, buffer.mDataByteSize > 0 else { continue }
+        var loudest: Float = 0
+        for (index, buffer) in buffers.enumerated() {
+            guard index < readableStreams.count, readableStreams[index],
+                  let data = buffer.mData, buffer.mDataByteSize > 0
+            else { continue }
             let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
             let samples = UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count)
-            accumulatedPeak = max(accumulatedPeak, InputLevelMeter.peakAmplitude(samples))
-            let channels = max(buffer.mNumberChannels, 1)
-            frames = max(frames, UInt32(count) / channels)
+            loudest = max(loudest, InputLevelMeter.peakAmplitude(samples))
         }
-        accumulatedFrames += frames
-        guard accumulatedFrames >= Self.framesPerReading else { return }
-
-        let peak = accumulatedPeak
-        accumulatedPeak = 0
-        accumulatedFrames = 0
-        onReading(InputLevelMeter.decibels(fromPeak: peak))
+        let measured = loudest
+        _ = peak.withLockIfAvailable { value in
+            value = max(value ?? 0, measured)
+        }
     }
 }
